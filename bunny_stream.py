@@ -349,14 +349,19 @@ async def bunny_stream_webhook(request: Request):
     raw_status = int(info.get("status", 0))
     length = info.get("length")
     playback_url = _playback_url(video_id, _pick_resolution(info.get("availableResolutions") or ""))
-    _self_heal_post_media_url(
-        video_id,
-        raw_status,
-        playback_url,
-        width=info.get("width"),
-        height=info.get("height"),
-        duration_seconds=int(length) if length else None,
-    )
+    try:
+        _self_heal_post_media_url(
+            video_id,
+            raw_status,
+            playback_url,
+            width=info.get("width"),
+            height=info.get("height"),
+            duration_seconds=int(length) if length else None,
+            raise_on_error=True,
+        )
+    except BunnyError as e:
+        # Bunny retries 5xx responses; never acknowledge an event we did not persist.
+        raise HTTPException(status_code=502, detail=f"Could not persist Bunny video status: {e}")
     return {"ok": True, "video_id": video_id, "video_status": raw_status}
 
 
@@ -426,6 +431,7 @@ def _self_heal_post_media_url(
     width: Optional[int] = None,
     height: Optional[int] = None,
     duration_seconds: Optional[int] = None,
+    raise_on_error: bool = False,
 ) -> None:
     """
     Persists this poll's result onto every posts row for this video, via
@@ -456,6 +462,8 @@ def _self_heal_post_media_url(
     with (never a real one — it hasn't finished uploading yet).
     """
     if supabase_admin is None:
+        if raise_on_error:
+            raise BunnyError("Supabase service-role client is not configured")
         return
     new_status = "failed" if raw_status in _STATUS_FAILED else ("ready" if raw_status in _STATUS_FINISHED else None)
     try:
@@ -485,3 +493,5 @@ def _self_heal_post_media_url(
         # this codebase: worse case is the next poll (from anyone) tries
         # again, never that a transient DB hiccup breaks video playback.
         print(f"[WARN] self-heal write-back failed for bunny video {video_id}: {e}")
+        if raise_on_error:
+            raise BunnyError(f"database write failed: {e}") from e
