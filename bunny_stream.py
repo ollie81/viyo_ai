@@ -324,13 +324,15 @@ async def bunny_stream_webhook(request: Request):
 
     try:
         event = json.loads(body)
-        library_id = str(event.get("VideoLibraryId", ""))
-        video_id = str(event.get("VideoGuid", ""))
+        if not isinstance(event, dict):
+            raise ValueError("Webhook body must be an object.")
+        library_id = str(event.get("VideoLibraryId", "")).strip()
+        video_id = str(event.get("VideoGuid", "")).strip()
         event_status = int(event.get("Status", -1))
     except (TypeError, ValueError, json.JSONDecodeError):
         raise HTTPException(status_code=400, detail="Invalid Bunny webhook payload.")
 
-    if library_id != str(BUNNY_STREAM_LIBRARY_ID) or not video_id:
+    if library_id != str(BUNNY_STREAM_LIBRARY_ID) or not video_id or video_id.lower() == "none":
         raise HTTPException(status_code=400, detail="Webhook does not match this video library.")
 
     # 3 = all resolutions finished, 4 = a resolution finished,
