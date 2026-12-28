@@ -6,7 +6,8 @@ Supabase Storage keeps serving every video posted before this existed
 — see Post.videoProvider in the Flutter app, which is null/'supabase'
 for those rows and 'bunny' only for a post created through this flow.
 
-Two endpoints, both auth'd (no guest):
+The upload and status endpoints are auth'd; the webhook is public but
+authenticated with Bunny Stream's signed raw-body signature:
 
 - POST /api/v1/videos/bunny/create — creates the Bunny video object
   server-side (needs the real API key) and hands the client back only
@@ -20,6 +21,10 @@ Two endpoints, both auth'd (no guest):
 - GET /api/v1/videos/bunny/{video_id}/status — proxies Bunny's own
   get-video call (needs the API key again) so the client can poll
   whether processing has finished, without the key.
+
+- POST /api/v1/videos/bunny/webhook — verifies Bunny Stream's v1
+  HMAC-SHA256 signature and persists authoritative processing updates.
+  Client polling remains available as a fallback.
 
 MP4 Fallback, not HLS: Bunny's HLS (.m3u8) output needs hls.js on web
 (Chrome has no native HLS support), which the existing video_player-
