@@ -44,6 +44,7 @@ jobs:
           python -c "import main"
           python -c "import coach"
           python -c "import repurpose"
+          python -c "import bunny_stream"
           python -c "import coins"
           python -c "import leaderboard"
           python -c "import posts"
