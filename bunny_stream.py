@@ -6,7 +6,8 @@ Supabase Storage keeps serving every video posted before this existed
 — see Post.videoProvider in the Flutter app, which is null/'supabase'
 for those rows and 'bunny' only for a post created through this flow.
 
-Two endpoints, both auth'd (no guest):
+The upload and status endpoints are auth'd; the webhook is public but
+authenticated with Bunny Stream's signed raw-body signature:
 
 - POST /api/v1/videos/bunny/create — creates the Bunny video object
   server-side (needs the real API key) and hands the client back only
@@ -21,6 +22,10 @@ Two endpoints, both auth'd (no guest):
   get-video call (needs the API key again) so the client can poll
   whether processing has finished, without the key.
 
+- POST /api/v1/videos/bunny/webhook — verifies Bunny Stream's v1
+  HMAC-SHA256 signature and persists authoritative processing updates.
+  Client polling remains available as a fallback.
+
 MP4 Fallback, not HLS: Bunny's HLS (.m3u8) output needs hls.js on web
 (Chrome has no native HLS support), which the existing video_player-
 based player here doesn't include. Bunny's per-video MP4 Fallback URL
@@ -32,12 +37,14 @@ Bunny's dashboard (Stream > this library > General) — see the config
 notes handed back with this change.
 """
 import hashlib
+import hmac
+import json
 import os
 import time
 from typing import Optional
 
 import requests
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel
 from supabase import create_client, Client
 
@@ -57,6 +64,9 @@ if SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY:
     supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 
 BUNNY_STREAM_API_KEY = os.environ.get("BUNNY_STREAM_API_KEY", "")
+# Bunny Stream signs webhook bodies with the library read-only API key.
+# Keep this separate from the read-write key used for server-side API calls.
+BUNNY_STREAM_READ_ONLY_API_KEY = os.environ.get("BUNNY_STREAM_READ_ONLY_API_KEY", "")
 BUNNY_STREAM_LIBRARY_ID = os.environ.get("BUNNY_STREAM_LIBRARY_ID", "")
 # The CDN hostname Bunny assigns this library's pull zone (Stream > the
 # library > General > "Pull Zone Hostname", e.g. vz-xxxxx.b-cdn.net) —
@@ -107,6 +117,18 @@ _UPLOAD_WINDOW_SECONDS = 6 * 60 * 60
 # 5 Error, 6 UploadFailed, 7 JitSegmenting, 8 JitPlaylistsCreated.
 _STATUS_FINISHED = {4, 8}
 _STATUS_FAILED = {5, 6}
+
+
+def _verify_stream_webhook_signature(body: bytes, signature: str, version: str) -> bool:
+    """Verify Bunny Stream's v1 HMAC-SHA256 signature over the raw body."""
+    if version != "v1" or len(signature) != 64:
+        return False
+    expected = hmac.new(
+        BUNNY_STREAM_READ_ONLY_API_KEY.encode("utf-8"),
+        body,
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(signature.lower(), expected)
 
 
 def _configured() -> bool:
@@ -283,6 +305,71 @@ class BunnyVideoStatusResponse(BaseModel):
     duration_seconds: Optional[int] = None
 
 
+@router.post("/videos/bunny/webhook")
+async def bunny_stream_webhook(request: Request):
+    """
+    Receives Bunny Stream state-change notifications.
+
+    Configure the Stream library webhook URL as:
+      https://<backend-host>/api/v1/videos/bunny/webhook
+
+    Bunny Stream signs the exact raw request body with HMAC-SHA256 using
+    the library's read-only API key. The webhook's Status values differ
+    from the Get Video API's status values, so always fetch the video
+    record before persisting status, dimensions, duration or playback URL.
+    """
+    if not BUNNY_STREAM_READ_ONLY_API_KEY or not _configured():
+        raise HTTPException(status_code=503, detail="Bunny Stream webhook is not configured.")
+
+    version = request.headers.get("X-BunnyStream-Signature-Version", "")
+    signature = request.headers.get("X-BunnyStream-Signature", "")
+    body = await request.body()
+    if not _verify_stream_webhook_signature(body, signature, version):
+        raise HTTPException(status_code=401, detail="Invalid Bunny webhook signature.")
+
+    try:
+        event = json.loads(body)
+        if not isinstance(event, dict):
+            raise ValueError("Webhook body must be an object.")
+        library_id = str(event.get("VideoLibraryId", "")).strip()
+        video_id = str(event.get("VideoGuid", "")).strip()
+        event_status = int(event.get("Status", -1))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        raise HTTPException(status_code=400, detail="Invalid Bunny webhook payload.")
+
+    if library_id != str(BUNNY_STREAM_LIBRARY_ID) or not video_id or video_id.lower() == "none":
+        raise HTTPException(status_code=400, detail="Webhook does not match this video library.")
+
+    # 3 = all resolutions finished, 4 = a resolution finished,
+    # 5 = encoding failed. Ignore upload/AI/deletion events.
+    if event_status not in {3, 4, 5}:
+        return {"ok": True, "ignored": True}
+
+    try:
+        info = get_video_info(video_id)
+    except BunnyError as e:
+        # A non-2xx response asks Bunny to retry rather than losing the event.
+        raise HTTPException(status_code=502, detail=f"Could not refresh Bunny video: {e}")
+
+    raw_status = int(info.get("status", 0))
+    length = info.get("length")
+    playback_url = _playback_url(video_id, _pick_resolution(info.get("availableResolutions") or ""))
+    try:
+        _self_heal_post_media_url(
+            video_id,
+            raw_status,
+            playback_url,
+            width=info.get("width"),
+            height=info.get("height"),
+            duration_seconds=int(length) if length else None,
+            raise_on_error=True,
+        )
+    except BunnyError as e:
+        # Bunny retries 5xx responses; never acknowledge an event we did not persist.
+        raise HTTPException(status_code=502, detail=f"Could not persist Bunny video status: {e}")
+    return {"ok": True, "video_id": video_id, "video_status": raw_status}
+
+
 @router.get("/videos/bunny/{video_id}/status", response_model=BunnyVideoStatusResponse)
 async def get_bunny_video_status(video_id: str, user_id: str = Depends(_get_current_user_id)):
     """
@@ -349,6 +436,7 @@ def _self_heal_post_media_url(
     width: Optional[int] = None,
     height: Optional[int] = None,
     duration_seconds: Optional[int] = None,
+    raise_on_error: bool = False,
 ) -> None:
     """
     Persists this poll's result onto every posts row for this video, via
@@ -379,6 +467,8 @@ def _self_heal_post_media_url(
     with (never a real one — it hasn't finished uploading yet).
     """
     if supabase_admin is None:
+        if raise_on_error:
+            raise BunnyError("Supabase service-role client is not configured")
         return
     new_status = "failed" if raw_status in _STATUS_FAILED else ("ready" if raw_status in _STATUS_FINISHED else None)
     try:
@@ -408,3 +498,5 @@ def _self_heal_post_media_url(
         # this codebase: worse case is the next poll (from anyone) tries
         # again, never that a transient DB hiccup breaks video playback.
         print(f"[WARN] self-heal write-back failed for bunny video {video_id}: {e}")
+        if raise_on_error:
+            raise BunnyError(f"database write failed: {e}") from e

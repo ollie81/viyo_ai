@@ -28,6 +28,10 @@ jobs:
 
       - name: Compile check
         run: python -m compileall -q .
+      - name: Bunny Stream webhook tests
+        run: |
+          pip install pytest
+          python -m pytest -q tests/test_bunny_stream_webhook.py
 
       - name: Import smoke test
         # ALLOW_INSECURE_AUTH lets main.py's startup check pass without a
@@ -44,6 +48,7 @@ jobs:
           python -c "import main"
           python -c "import coach"
           python -c "import repurpose"
+          python -c "import bunny_stream"
           python -c "import coins"
           python -c "import leaderboard"
           python -c "import posts"
