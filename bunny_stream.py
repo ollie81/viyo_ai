@@ -114,6 +114,18 @@ _STATUS_FINISHED = {4, 8}
 _STATUS_FAILED = {5, 6}
 
 
+def _verify_stream_webhook_signature(body: bytes, signature: str, version: str) -> bool:
+    """Verify Bunny Stream's v1 HMAC-SHA256 signature over the raw body."""
+    if version != "v1" or len(signature) != 64:
+        return False
+    expected = hmac.new(
+        BUNNY_STREAM_READ_ONLY_API_KEY.encode("utf-8"),
+        body,
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(signature.lower(), expected)
+
+
 def _configured() -> bool:
     return bool(BUNNY_STREAM_API_KEY and BUNNY_STREAM_LIBRARY_ID and BUNNY_STREAM_PULL_ZONE)
 
@@ -306,16 +318,8 @@ async def bunny_stream_webhook(request: Request):
 
     version = request.headers.get("X-BunnyStream-Signature-Version", "")
     signature = request.headers.get("X-BunnyStream-Signature", "")
-    if version != "v1" or len(signature) != 64:
-        raise HTTPException(status_code=401, detail="Invalid Bunny webhook signature.")
-
     body = await request.body()
-    expected = hmac.new(
-        BUNNY_STREAM_READ_ONLY_API_KEY.encode("utf-8"),
-        body,
-        hashlib.sha256,
-    ).hexdigest()
-    if not hmac.compare_digest(signature.lower(), expected):
+    if not _verify_stream_webhook_signature(body, signature, version):
         raise HTTPException(status_code=401, detail="Invalid Bunny webhook signature.")
 
     try:
