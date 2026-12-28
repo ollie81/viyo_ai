@@ -32,12 +32,14 @@ Bunny's dashboard (Stream > this library > General) — see the config
 notes handed back with this change.
 """
 import hashlib
+import hmac
+import json
 import os
 import time
 from typing import Optional
 
 import requests
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel
 from supabase import create_client, Client
 
@@ -57,6 +59,9 @@ if SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY:
     supabase_admin = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 
 BUNNY_STREAM_API_KEY = os.environ.get("BUNNY_STREAM_API_KEY", "")
+# Bunny Stream signs webhook bodies with the library read-only API key.
+# Keep this separate from the read-write key used for server-side API calls.
+BUNNY_STREAM_READ_ONLY_API_KEY = os.environ.get("BUNNY_STREAM_READ_ONLY_API_KEY", "")
 BUNNY_STREAM_LIBRARY_ID = os.environ.get("BUNNY_STREAM_LIBRARY_ID", "")
 # The CDN hostname Bunny assigns this library's pull zone (Stream > the
 # library > General > "Pull Zone Hostname", e.g. vz-xxxxx.b-cdn.net) —
@@ -281,6 +286,72 @@ class BunnyVideoStatusResponse(BaseModel):
     playback_url: str
     thumbnail_url: str
     duration_seconds: Optional[int] = None
+
+
+@router.post("/videos/bunny/webhook")
+async def bunny_stream_webhook(request: Request):
+    """
+    Receives Bunny Stream state-change notifications.
+
+    Configure the Stream library webhook URL as:
+      https://<backend-host>/api/v1/videos/bunny/webhook
+
+    Bunny Stream signs the exact raw request body with HMAC-SHA256 using
+    the library's read-only API key. The webhook's Status values differ
+    from the Get Video API's status values, so always fetch the video
+    record before persisting status, dimensions, duration or playback URL.
+    """
+    if not BUNNY_STREAM_READ_ONLY_API_KEY or not _configured():
+        raise HTTPException(status_code=503, detail="Bunny Stream webhook is not configured.")
+
+    version = request.headers.get("X-BunnyStream-Signature-Version", "")
+    signature = request.headers.get("X-BunnyStream-Signature", "")
+    if version != "v1" or len(signature) != 64:
+        raise HTTPException(status_code=401, detail="Invalid Bunny webhook signature.")
+
+    body = await request.body()
+    expected = hmac.new(
+        BUNNY_STREAM_READ_ONLY_API_KEY.encode("utf-8"),
+        body,
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(signature.lower(), expected):
+        raise HTTPException(status_code=401, detail="Invalid Bunny webhook signature.")
+
+    try:
+        event = json.loads(body)
+        library_id = str(event.get("VideoLibraryId", ""))
+        video_id = str(event.get("VideoGuid", ""))
+        event_status = int(event.get("Status", -1))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        raise HTTPException(status_code=400, detail="Invalid Bunny webhook payload.")
+
+    if library_id != str(BUNNY_STREAM_LIBRARY_ID) or not video_id:
+        raise HTTPException(status_code=400, detail="Webhook does not match this video library.")
+
+    # 3 = all resolutions finished, 4 = a resolution finished,
+    # 5 = encoding failed. Ignore upload/AI/deletion events.
+    if event_status not in {3, 4, 5}:
+        return {"ok": True, "ignored": True}
+
+    try:
+        info = get_video_info(video_id)
+    except BunnyError as e:
+        # A non-2xx response asks Bunny to retry rather than losing the event.
+        raise HTTPException(status_code=502, detail=f"Could not refresh Bunny video: {e}")
+
+    raw_status = int(info.get("status", 0))
+    length = info.get("length")
+    playback_url = _playback_url(video_id, _pick_resolution(info.get("availableResolutions") or ""))
+    _self_heal_post_media_url(
+        video_id,
+        raw_status,
+        playback_url,
+        width=info.get("width"),
+        height=info.get("height"),
+        duration_seconds=int(length) if length else None,
+    )
+    return {"ok": True, "video_id": video_id, "video_status": raw_status}
 
 
 @router.get("/videos/bunny/{video_id}/status", response_model=BunnyVideoStatusResponse)
